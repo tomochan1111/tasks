@@ -82,7 +82,7 @@
   .wd button.on { background:var(--accent); color:#fff; font-weight:700; }
   .preview { margin-top:14px; padding:12px; border-radius:10px; background:#eef5f0; font-size:14.5px; color:#235a40; line-height:1.5; }
   .preview.err { background:#fbeceb; color:var(--over); }
-  dl { margin:14px 0 0; display:grid; grid-template-columns:80px 1fr; gap:8px 10px; font-size:15px; }
+  dl { margin:14px 0 0; display:grid; grid-template-columns:96px 1fr; gap:8px 10px; font-size:15px; }
   dt { color:var(--sub); } dd { margin:0; } dd.memo { white-space:pre-wrap; }
   .count { border-radius:14px; padding:14px 16px; background:#f0efe9; }
   .count .big { font-size:26px; font-weight:800; color:var(--later); }
@@ -114,6 +114,25 @@
   header .icon.spin { animation:spin 1s linear infinite; }
   #toast button:disabled { color:#8a8a8a; }
   .push-st { font-size:13.5px; color:var(--sub); margin:4px 0 10px; line-height:1.6; }
+  .hseg { display:flex; gap:6px; margin:12px 4px 4px; background:#e9e7df; padding:4px; border-radius:12px; }
+  .hseg button { flex:1; padding:8px 0; border-radius:9px; font-size:14px; color:var(--sub); }
+  .hseg button.on { background:#fff; color:var(--ink); font-weight:700; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+  .hgroup { background:#fff; border-radius:14px; padding:14px; margin-top:10px; }
+  .hgroup.gone { opacity:.6; }
+  .hhead { display:flex; align-items:baseline; gap:8px; }
+  .hname { flex:1; font-weight:700; line-height:1.35; }
+  .hcat { font-size:12px; color:var(--sub); font-weight:400; margin-left:4px; }
+  .hcount { font-size:13px; color:var(--accent); font-weight:700; flex:none; }
+  .hmeta { font-size:12.5px; color:var(--sub); margin-top:4px; line-height:1.55; }
+  .hwho { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+  .hwho span { font-size:12px; background:#eef5f0; color:#235a40; border-radius:999px; padding:3px 9px; }
+  .hrows { margin-top:8px; border-top:1px solid var(--line); }
+  .hrow { display:flex; gap:10px; padding:8px 0 0; font-size:14px; }
+  .hrow .d { width:118px; flex:none; color:var(--sub); }
+  .hrow.more { display:none; }
+  .hrows.open .hrow.more { display:flex; }
+  .hmore { margin-top:8px; font-size:13px; color:var(--accent); font-weight:700; }
+  .dhist .hrow { font-size:14.5px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -406,13 +425,55 @@ function card(t) {
 }
 
 /* ---------- 履歴 ---------- */
-async function renderHistory() {
-  const list = await run('history');
-  $('#history').innerHTML = !list.length ? '<div class="empty">まだ完了の記録がありません。</div>' :
-    '<div class="group">最近の完了記録</div><div class="hist">' + list.map(h =>
-      `<div class="row ${h.cancelled ? 'cx' : ''}"><div class="d">${esc(fmt(h.date))}</div>
-       <div class="n">${esc(h.taskName)}</div><div class="b">${esc(h.by)}</div></div>`).join('') + '</div>';
+let histMode = 'task';
+function agoText(d) { const n = daysBetween(D.today, d); return n === 0 ? '今日' : n + '日前'; }
+function histRows(entries, showFirst) {
+  return entries.map((e, i) => `<div class="hrow ${i >= showFirst ? 'more' : ''}"><div class="d">${esc(fmt(e.date))}</div><div>${esc(e.by)}</div></div>`).join('');
 }
+function whoChips(who) { return who.length ? '<div class="hwho">' + who.map(w => `<span>${esc(w.name)} ${w.count}回</span>`).join('') + '</div>' : ''; }
+function groupCard(g) {
+  const meta = [];
+  if (g.last) meta.push('最後: ' + fmt(g.last.date) + ' ' + g.last.by + '(' + agoText(g.last.date) + ')');
+  if (g.avgDays != null) meta.push('平均 ' + g.avgDays + '日おき');
+  if (g.schedule) meta.push('予定: ' + g.schedule);
+  const SHOW = 3;
+  return `<div class="hgroup ${g.exists ? '' : 'gone'}">
+    <div class="hhead"><div class="hname">${esc(g.name)}${g.category ? `<span class="hcat">${esc(g.category)}</span>` : ''}${g.exists ? '' : '<span class="hcat">(削除したタスク)</span>'}</div>
+      <div class="hcount">${g.count}回</div></div>
+    <div class="hmeta">${esc(meta.join(' ・ '))}</div>
+    ${whoChips(g.who)}
+    <div class="hrows">${histRows(g.entries, SHOW)}</div>
+    ${g.entries.length > SHOW ? `<button class="hmore" data-more>すべて表示(${g.entries.length}件)</button>` : ''}
+  </div>`;
+}
+async function renderHistory() {
+  const el = $('#history');
+  const seg = `<div class="hseg"><button data-hm="task" class="${histMode === 'task' ? 'on' : ''}">タスクごと</button><button data-hm="time" class="${histMode === 'time' ? 'on' : ''}">新しい順</button></div>`;
+  el.innerHTML = seg + '<div class="empty">読み込み中…</div>';
+  $('#refresh').classList.add('spin');
+  try {
+    let body;
+    if (histMode === 'task') {
+      const groups = await call('historyByTask');
+      body = !groups.length ? '<div class="empty">まだ完了の記録がありません。</div>' : groups.map(groupCard).join('');
+    } else {
+      const list = await call('history');
+      body = !list.length ? '<div class="empty">まだ完了の記録がありません。</div>' :
+        '<div class="group">最近の完了記録(200件まで)</div><div class="hist">' + list.map(h =>
+          `<div class="row ${h.cancelled ? 'cx' : ''}"><div class="d">${esc(fmt(h.date))}</div>
+           <div class="n">${esc(h.taskName)}</div><div class="b">${esc(h.by)}</div></div>`).join('') + '</div>';
+    }
+    if (tab === 'history') el.innerHTML = seg + body;
+  } catch (e) {
+    if (!e.code) el.innerHTML = seg + `<div class="empty">読み込めませんでした。<br>${esc(e.message)}</div>`;
+  } finally { $('#refresh').classList.remove('spin'); }
+}
+$('#history').addEventListener('click', e => {
+  const m = e.target.closest('[data-hm]');
+  if (m) { histMode = m.dataset.hm; renderHistory(); return; }
+  const more = e.target.closest('[data-more]');
+  if (more) { more.previousElementSibling.classList.add('open'); more.remove(); }
+});
 
 /* ---------- 完了 ---------- */
 /* 完了:画面はすぐ更新し、保存は裏で行う(失敗したら元に戻す) */
@@ -462,7 +523,17 @@ function openDetail(id) {
     <div class="actions">
       <button class="btn ghost" id="d-edit">編集</button>
       <button class="btn danger" id="d-del">削除</button>
-    </div>`);
+    </div>
+    <div class="lbl" style="margin-top:22px">これまでの記録</div>
+    <div id="d-hist" class="dhist push-st">読み込み中…</div>`);
+  call('taskHistory', { id: t.id }).then(g => {
+    const box = $('#d-hist');
+    if (!box) return;
+    if (!g || !g.count) { box.textContent = 'まだ記録がありません。'; return; }
+    box.innerHTML = `<div>${g.count}回${g.avgDays != null ? ' ・ 平均 ' + g.avgDays + '日おき' : ''}</div>` + whoChips(g.who) +
+      `<div class="hrows">${histRows(g.entries.slice(0, 10), 10)}</div>` +
+      (g.count > 10 ? '<div class="hmeta">それより前の記録は「履歴」タブで見られます。</div>' : '');
+  }).catch(e => { const box = $('#d-hist'); if (box && !e.code) box.textContent = '記録を読み込めませんでした。'; });
   const di = $('#d-date'); di.value = D.today; di.max = D.today;
   $('#d-done').onclick = () => { if (!di.value) return alert('完了した日を選んでください'); complete(t.id, di.value); };
   $('#d-edit').onclick = () => openForm(t);
