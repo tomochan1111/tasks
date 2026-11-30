@@ -325,7 +325,7 @@ const SID = store('kt_sid', QS.get('s'));
 let TOKEN = store('kt_token', '');
 function setToken(t) {
   TOKEN = t || '';
-  try { t ? localStorage.setItem('kt_token', t) : (localStorage.removeItem('kt_token'), localStorage.removeItem('kt_cache')); } catch (e) {}
+  try { t ? localStorage.setItem('kt_token', t) : ['kt_token', 'kt_cache', 'kt_hist_task', 'kt_hist_time'].forEach(k => localStorage.removeItem(k)); } catch (e) {}
 }
 /* 前回のデータを端末に残して、起動したらすぐ表示する */
 function localToday() {
@@ -335,6 +335,8 @@ function localToday() {
 function saveCache() { try { localStorage.setItem('kt_cache', JSON.stringify(D)); } catch (e) {} }
 function loadCache() { try { const c = JSON.parse(localStorage.getItem('kt_cache') || 'null'); if (c && c.tasks) { c.today = localToday(); return c; } } catch (e) {} return null; }
 let pending = 0;   // 保存中の操作の数
+function getJSON(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } }
+function setJSON(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 function applyServer(d) { if (pending === 0) { D = d; saveCache(); render(); } }
 async function call(action, args) {
   let r;
@@ -442,37 +444,53 @@ function groupCard(g) {
       <div class="hcount">${g.count}回</div></div>
     <div class="hmeta">${esc(meta.join(' ・ '))}</div>
     ${whoChips(g.who)}
-    <div class="hrows">${histRows(g.entries, SHOW)}</div>
-    ${g.entries.length > SHOW ? `<button class="hmore" data-more>すべて表示(${g.entries.length}件)</button>` : ''}
+    <div class="hrows ${openGroups.has(g.taskId) ? 'open' : ''}">${histRows(g.entries, SHOW)}</div>
+    ${g.entries.length > SHOW && !openGroups.has(g.taskId) ? `<button class="hmore" data-more="${esc(g.taskId)}">すべて表示(${g.entries.length}件)</button>` : ''}
   </div>`;
 }
+const openGroups = new Set();   // 「すべて表示」を開いたタスク
+const HIST_KEY = { task:'kt_hist_task', time:'kt_hist_time' };
+function histBody(mode, data) {
+  if (!data.length) return '<div class="empty">まだ完了の記録がありません。</div>';
+  if (mode === 'task') return data.map(groupCard).join('');
+  return '<div class="group">最近の完了記録(200件まで)</div><div class="hist">' + data.map(h =>
+    `<div class="row ${h.cancelled ? 'cx' : ''}"><div class="d">${esc(fmt(h.date))}</div>
+     <div class="n">${esc(h.taskName)}</div><div class="b">${esc(h.by)}</div></div>`).join('') + '</div>';
+}
+/** 前回の履歴をすぐ表示し、最新分を裏で読み込んで差し替える */
 async function renderHistory() {
-  const el = $('#history');
-  const seg = `<div class="hseg"><button data-hm="task" class="${histMode === 'task' ? 'on' : ''}">タスクごと</button><button data-hm="time" class="${histMode === 'time' ? 'on' : ''}">新しい順</button></div>`;
-  el.innerHTML = seg + '<div class="empty">読み込み中…</div>';
+  const el = $('#history'), mode = histMode;
+  const seg = `<div class="hseg"><button data-hm="task" class="${mode === 'task' ? 'on' : ''}">タスクごと</button><button data-hm="time" class="${mode === 'time' ? 'on' : ''}">新しい順</button></div>`;
+  const cached = getJSON(HIST_KEY[mode]);
+  const scroll = window.scrollY;
+  el.innerHTML = seg + (cached ? histBody(mode, cached) : '<div class="empty">読み込み中…</div>');
+  if (cached) window.scrollTo(0, scroll);
   $('#refresh').classList.add('spin');
   try {
-    let body;
-    if (histMode === 'task') {
-      const groups = await call('historyByTask');
-      body = !groups.length ? '<div class="empty">まだ完了の記録がありません。</div>' : groups.map(groupCard).join('');
-    } else {
-      const list = await call('history');
-      body = !list.length ? '<div class="empty">まだ完了の記録がありません。</div>' :
-        '<div class="group">最近の完了記録(200件まで)</div><div class="hist">' + list.map(h =>
-          `<div class="row ${h.cancelled ? 'cx' : ''}"><div class="d">${esc(fmt(h.date))}</div>
-           <div class="n">${esc(h.taskName)}</div><div class="b">${esc(h.by)}</div></div>`).join('') + '</div>';
+    const data = await call(mode === 'task' ? 'historyByTask' : 'history');
+    setJSON(HIST_KEY[mode], data);
+    if (tab === 'history' && histMode === mode) {
+      const y = window.scrollY;
+      el.innerHTML = seg + histBody(mode, data);
+      window.scrollTo(0, y);
     }
-    if (tab === 'history') el.innerHTML = seg + body;
   } catch (e) {
-    if (!e.code) el.innerHTML = seg + `<div class="empty">読み込めませんでした。<br>${esc(e.message)}</div>`;
+    if (!e.code && !cached && histMode === mode) el.innerHTML = seg + `<div class="empty">読み込めませんでした。<br>${esc(e.message)}</div>`;
+    else if (!e.code) toast('履歴を更新できませんでした(通信を確認してください)');
   } finally { $('#refresh').classList.remove('spin'); }
+}
+/** 起動後に裏で履歴を先読みしておく */
+function prefetchHistory() {
+  setTimeout(() => {
+    if (!TOKEN || tab === 'history') return;
+    call('historyByTask').then(d => setJSON(HIST_KEY.task, d)).catch(() => {});
+  }, 2000);
 }
 $('#history').addEventListener('click', e => {
   const m = e.target.closest('[data-hm]');
   if (m) { histMode = m.dataset.hm; renderHistory(); return; }
   const more = e.target.closest('[data-more]');
-  if (more) { more.previousElementSibling.classList.add('open'); more.remove(); }
+  if (more) { openGroups.add(more.dataset.more); more.previousElementSibling.classList.add('open'); more.remove(); }
 });
 
 /* ---------- 完了 ---------- */
@@ -526,14 +544,27 @@ function openDetail(id) {
     </div>
     <div class="lbl" style="margin-top:22px">これまでの記録</div>
     <div id="d-hist" class="dhist push-st">読み込み中…</div>`);
-  call('taskHistory', { id: t.id }).then(g => {
+  const showHist = g => {
     const box = $('#d-hist');
-    if (!box) return;
+    if (!box || box.dataset.tid !== t.id) return;
     if (!g || !g.count) { box.textContent = 'まだ記録がありません。'; return; }
     box.innerHTML = `<div>${g.count}回${g.avgDays != null ? ' ・ 平均 ' + g.avgDays + '日おき' : ''}</div>` + whoChips(g.who) +
       `<div class="hrows">${histRows(g.entries.slice(0, 10), 10)}</div>` +
       (g.count > 10 ? '<div class="hmeta">それより前の記録は「履歴」タブで見られます。</div>' : '');
-  }).catch(e => { const box = $('#d-hist'); if (box && !e.code) box.textContent = '記録を読み込めませんでした。'; });
+  };
+  $('#d-hist').dataset.tid = t.id;
+  const groups = getJSON(HIST_KEY.task);
+  const cachedG = groups && groups.find(x => x.taskId === t.id);
+  if (cachedG) showHist(cachedG);
+  call('taskHistory', { id: t.id }).then(g => {
+    showHist(g);
+    const all = getJSON(HIST_KEY.task);
+    if (all && g) {
+      const i = all.findIndex(x => x.taskId === g.taskId);
+      if (i >= 0) all[i] = g; else if (g.count) all.unshift(g);
+      setJSON(HIST_KEY.task, all);
+    }
+  }).catch(e => { const box = $('#d-hist'); if (box && !e.code && !cachedG) box.textContent = '記録を読み込めませんでした。'; });
   const di = $('#d-date'); di.value = D.today; di.max = D.today;
   $('#d-done').onclick = () => { if (!di.value) return alert('完了した日を選んでください'); complete(t.id, di.value); };
   $('#d-edit').onclick = () => openForm(t);
@@ -914,10 +945,11 @@ async function start() {
   if (cached) {
     D = cached; showApp(); render(); $('#loading').hidden = true;
     refresh();
+    prefetchHistory();
     return;
   }
   $('#loading').hidden = false;
-  try { D = await call('getData'); saveCache(); showApp(); render(); }
+  try { D = await call('getData'); saveCache(); showApp(); render(); prefetchHistory(); }
   catch (e) {
     if (!e.code) authPage(`<p class="lead">読み込めませんでした。<br>${esc(e.message)}</p><button class="btn primary" onclick="start()">もう一度</button>`);
   }
