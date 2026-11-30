@@ -1,0 +1,15 @@
+{
+ "name": "家族タスク",
+ "short_name": "家族タスク",
+ "display": "standalone",
+ "background_color": "#f4f3ee",
+ "theme_color": "#f4f3ee",
+ "icons": [
+  {
+   "src": "icon.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "any"
+  }
+ ]
+}
