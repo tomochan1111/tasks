@@ -111,6 +111,9 @@
   .auth .msg { margin-top:14px; font-size:14px; color:var(--over); min-height:1em; line-height:1.5; }
   .auth .note { margin-top:18px; font-size:12.5px; color:var(--sub); line-height:1.6; text-align:center; }
   header .me { border:1px solid var(--line); border-radius:999px; padding:5px 12px; background:#fff; }
+  header .icon.spin { animation:spin 1s linear infinite; }
+  #toast button:disabled { color:#8a8a8a; }
+  .push-st { font-size:13.5px; color:var(--sub); margin:4px 0 10px; line-height:1.6; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -301,7 +304,19 @@ const QS = new URLSearchParams(location.search);
 function store(k, v) { try { if (v) localStorage.setItem(k, v); return v || localStorage.getItem(k) || ''; } catch (e) { return v || ''; } }
 const SID = store('kt_sid', QS.get('s'));
 let TOKEN = store('kt_token', '');
-function setToken(t) { TOKEN = t || ''; try { t ? localStorage.setItem('kt_token', t) : localStorage.removeItem('kt_token'); } catch (e) {} }
+function setToken(t) {
+  TOKEN = t || '';
+  try { t ? localStorage.setItem('kt_token', t) : (localStorage.removeItem('kt_token'), localStorage.removeItem('kt_cache')); } catch (e) {}
+}
+/* 前回のデータを端末に残して、起動したらすぐ表示する */
+function localToday() {
+  const p = new Intl.DateTimeFormat('en-CA', { timeZone:'Asia/Tokyo', year:'numeric', month:'2-digit', day:'2-digit' }).format(new Date());
+  return p.slice(0, 10);
+}
+function saveCache() { try { localStorage.setItem('kt_cache', JSON.stringify(D)); } catch (e) {} }
+function loadCache() { try { const c = JSON.parse(localStorage.getItem('kt_cache') || 'null'); if (c && c.tasks) { c.today = localToday(); return c; } } catch (e) {} return null; }
+let pending = 0;   // 保存中の操作の数
+function applyServer(d) { if (pending === 0) { D = d; saveCache(); render(); } }
 async function call(action, args) {
   let r;
   try {
@@ -400,12 +415,30 @@ async function renderHistory() {
 }
 
 /* ---------- 完了 ---------- */
+/* 完了:画面はすぐ更新し、保存は裏で行う(失敗したら元に戻す) */
 async function complete(id, date) {
-  const t = D.tasks.find(x => x.id === id);
-  const r = await run('complete', { id, date });
-  D = r.data; render(); closeSheet();
-  const nx = r.nextEnd && r.nextEnd !== r.next ? fmt(r.next) + '〜' + fmt(r.nextEnd) : fmt(r.next);
-  toast(`「${t ? t.name : ''}」完了。次回は ${nx}`, r.histId);
+  const i = D.tasks.findIndex(x => x.id === id);
+  if (i < 0) return;
+  const t = D.tasks[i];
+  const backup = JSON.parse(JSON.stringify(D.tasks[i]));
+  const o = nextAfterDone(t, date);
+  if (o) D.tasks[i] = Object.assign({}, t, { nextDue:o.start, nextEnd:o.end, lastDone:date, lastBy:D.me });
+  render(); closeSheet();
+  const nx = o ? (o.end !== o.start ? fmt(o.start) + '〜' + fmt(o.end) : fmt(o.start)) : '';
+  const tt = toast(`「${t.name}」完了。${nx ? '次回は ' + nx : ''}`, true);
+  pending++;
+  try {
+    const r = await call('complete', { id, date });
+    pending--;
+    applyServer(r.data);
+    tt.ready(r.histId);
+  } catch (e) {
+    pending--;
+    const j = D.tasks.findIndex(x => x.id === id);
+    if (j >= 0) D.tasks[j] = backup;
+    render(); tt.close();
+    if (!e.code) alert('保存できませんでした。もう一度試してください。\n' + e.message);
+  }
 }
 
 /* ---------- 詳細 ---------- */
@@ -435,7 +468,11 @@ function openDetail(id) {
   $('#d-edit').onclick = () => openForm(t);
   $('#d-del').onclick = async () => {
     if (!confirm(`「${t.name}」を削除しますか?(元に戻せません)`)) return;
-    D = await run('deleteTask', { id: t.id }); render(); closeSheet(); toast('削除しました');
+    const backup = D.tasks.slice();
+    D.tasks = D.tasks.filter(x => x.id !== t.id); render(); closeSheet(); toast('削除しました');
+    pending++;
+    try { const d = await call('deleteTask', { id: t.id }); pending--; applyServer(d); }
+    catch (e) { pending--; D.tasks = backup; render(); if (!e.code) alert('削除できませんでした。\n' + e.message); }
   };
 }
 
@@ -579,7 +616,7 @@ function openForm(t) {
     if (!input.name) return alert('タスク名を入力してください');
     if (type === 'interval' && !input.nextDue) return alert('次回予定日を入力してください');
     if (type === 'weekly' && !input.weekdays.length) return alert('曜日を選んでください');
-    D = await run('saveTask', input); render(); closeSheet(); toast(t ? '保存しました' : '追加しました');
+    D = await run('saveTask', input); saveCache(); render(); closeSheet(); toast(t ? '保存しました' : '追加しました');
   };
 }
 function countText(s, e) {
@@ -623,16 +660,25 @@ document.addEventListener('focusin', e => {
   if (!el.closest || !el.closest('#panel') || !/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
   setTimeout(() => el.scrollIntoView({ block:'center', behavior:'smooth' }), 350);
 });
-let toastTimer;
-function toast(msg, histId) {
-  const el = $('#toast');
-  el.innerHTML = `<span>${esc(msg)}</span>` + (histId ? '<button id="undo">取り消す</button>' : '');
+let toastTimer, toastSeq = 0;
+/** withUndo=true のとき「取り消す」ボタン付き(保存が終わるまで押せない) */
+function toast(msg, withUndo) {
+  const el = $('#toast'), seq = ++toastSeq;
+  el.innerHTML = `<span>${esc(msg)}</span>` + (withUndo ? '<button id="undo" disabled>保存中…</button>' : '');
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 7000);
-  if (histId) $('#undo').onclick = async () => {
-    el.hidden = true;
-    D = await run('undo', { histId }); render(); if (tab === 'history') renderHistory(); toast('取り消しました');
+  toastTimer = setTimeout(() => { if (seq === toastSeq) el.hidden = true; }, 7000);
+  return {
+    close() { if (seq === toastSeq) el.hidden = true; },
+    ready(histId) {
+      const b = $('#undo');
+      if (seq !== toastSeq || !b) return;
+      b.disabled = false; b.textContent = '取り消す';
+      b.onclick = async () => {
+        el.hidden = true;
+        D = await run('undo', { histId }); saveCache(); render(); if (tab === 'history') renderHistory(); toast('取り消しました');
+      };
+    },
   };
 }
 function setTab(name) {
@@ -644,9 +690,12 @@ function setTab(name) {
   render();
   if (name === 'history') renderHistory();
 }
-async function refresh(silent) {
-  try { D = silent ? await call('getData') : await run('getData'); render(); if (tab === 'history' && !silent) renderHistory(); }
-  catch (e) { if (!silent) console.error(e); }
+async function refresh() {
+  if (pending) return;
+  $('#refresh').classList.add('spin');
+  try { applyServer(await call('getData')); if (tab === 'history') renderHistory(); }
+  catch (e) { if (!e.code) toast('更新できませんでした(通信を確認してください)'); }
+  finally { $('#refresh').classList.remove('spin'); }
 }
 
 $('#list').addEventListener('click', e => {
@@ -662,8 +711,8 @@ $('#chips').addEventListener('click', e => {
 $('#sheet').addEventListener('click', e => { if (e.target.closest('[data-close]')) closeSheet(); });
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => setTab(b.dataset.tab));
 $('#fab').onclick = () => openForm(null);
-$('#refresh').onclick = () => refresh(false);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#sheet').hidden && !$('#app').hidden) refresh(true); });
+$('#refresh').onclick = () => refresh();
+document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#sheet').hidden && !$('#app').hidden) refresh(); });
 
 /* ---------- ログイン ---------- */
 function showApp() { $('#auth').hidden = true; $('#app').hidden = false; }
@@ -692,6 +741,7 @@ function showLogin(msg) {
     try {
       const r = await call('login', { id, password: pw });
       setToken(r.token);
+      try { localStorage.removeItem('kt_cache'); } catch (e) {}
       try { localStorage.setItem('kt_id', id); } catch (e) {}
       if (r.mustChange) showChange(true, pw); else start();
     } catch (e) { $('#l-msg').textContent = e.message; }
@@ -723,18 +773,65 @@ function showChange(forced, currentPw) {
   };
 }
 function openAccount() {
+  const on = !!pushToken();
   openSheet(`<h2>${esc(D.me)}</h2>
+    <div class="lbl">通知</div>
+    <div class="push-st">${on ? 'この端末で通知を受け取っています。' : 'この端末は通知を受け取っていません。'}</div>
+    <button class="btn ${on ? 'ghost' : 'primary'}" id="a-push" style="margin-top:0">${on ? '通知をやめる' : 'この端末で通知を受け取る'}</button>
+    <div class="lbl" style="margin-top:22px">アカウント</div>
     <button class="btn ghost" id="a-pw" style="margin-top:6px">パスワードを変更</button>
     <button class="btn danger" id="a-out" style="margin-top:10px">ログアウト</button>
     <button class="btn ghost" data-close style="margin-top:10px">閉じる</button>`);
   $('#a-pw').onclick = () => showChange(false);
+  $('#a-push').onclick = () => on ? disablePush() : enablePush();
   $('#a-out').onclick = async () => {
     if (!confirm('この端末からログアウトしますか?')) return;
+    try { if (pushToken()) await call('unregisterPush', { token: pushToken() }); } catch (e) {}
+    try { localStorage.removeItem('kt_push'); } catch (e) {}
     try { await call('logout'); } catch (e) {}
     setToken(''); showLogin();
   };
 }
 $('#me').onclick = openAccount;
+
+/* ---------- プッシュ通知 ---------- */
+const FB_VER = '10.12.2';
+function pushToken() { try { return localStorage.getItem('kt_push') || ''; } catch (e) { return ''; } }
+function isStandalone() { return window.navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches; }
+function isIOS() { return /iPhone|iPad|iPod/.test(navigator.userAgent); }
+async function enablePush() {
+  if (!D.push) { alert('通知の準備がまだです。管理している家族に「Firebaseの設定」をしてもらってください。'); return; }
+  if (isIOS() && !isStandalone()) { alert('iPhoneでは、ホーム画面に追加したアイコンからアプリを開いたときだけ、通知を設定できます。'); return; }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    alert('この端末・ブラウザは通知に対応していません。' + (isIOS() ? '(iOS 16.4以降が必要です)' : '')); return;
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') { alert('通知が許可されませんでした。スマホの「設定」アプリで、このアプリの通知を許可してから、もう一度押してください。'); return; }
+  $('#loading').hidden = false;
+  try {
+    const reg = await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    const fa = await import(`https://www.gstatic.com/firebasejs/${FB_VER}/firebase-app.js`);
+    const fm = await import(`https://www.gstatic.com/firebasejs/${FB_VER}/firebase-messaging.js`);
+    if (!(await fm.isSupported())) throw new Error('この端末は通知に対応していません');
+    const app = fa.getApps().length ? fa.getApp() : fa.initializeApp(D.push.firebase);
+    const token = await fm.getToken(fm.getMessaging(app), { vapidKey: D.push.vapidKey, serviceWorkerRegistration: reg });
+    if (!token) throw new Error('通知の登録に失敗しました');
+    await call('registerPush', { token, ua: navigator.userAgent });
+    try { localStorage.setItem('kt_push', token); } catch (e) {}
+    closeSheet(); toast('この端末で通知を受け取ります');
+  } catch (e) {
+    if (!e.code) alert('通知の設定に失敗しました。\n' + (e && e.message ? e.message : e));
+  } finally { $('#loading').hidden = true; }
+}
+async function disablePush() {
+  const tk = pushToken();
+  $('#loading').hidden = false;
+  try { if (tk) await call('unregisterPush', { token: tk }); } catch (e) {}
+  try { localStorage.removeItem('kt_push'); } catch (e) {}
+  $('#loading').hidden = true;
+  closeSheet(); toast('この端末の通知をやめました');
+}
 
 async function start() {
   if (!SID) {
@@ -742,8 +839,14 @@ async function start() {
     return;
   }
   if (!TOKEN) { showLogin(); return; }
+  const cached = loadCache();
+  if (cached) {
+    D = cached; showApp(); render(); $('#loading').hidden = true;
+    refresh();
+    return;
+  }
   $('#loading').hidden = false;
-  try { D = await call('getData'); showApp(); render(); }
+  try { D = await call('getData'); saveCache(); showApp(); render(); }
   catch (e) {
     if (!e.code) authPage(`<p class="lead">読み込めませんでした。<br>${esc(e.message)}</p><button class="btn primary" onclick="start()">もう一度</button>`);
   }
