@@ -147,6 +147,8 @@
   .panel .hint { font-size:12px; color:var(--sub); margin-top:6px; line-height:1.6; }
   .seg { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
   .seg button { padding:11px 6px; border-radius:14px; background:#fff; border:1.5px solid var(--line); font-size:14px; }
+  .seg button.wide { grid-column:1 / -1; }
+  .panel .off { opacity:.4; pointer-events:none; filter:grayscale(1); }
   .seg button.on { background:var(--accent-2); border-color:var(--accent); color:var(--accent-ink); font-weight:700; }
   .wd { display:flex; gap:6px; margin-top:8px; }
   .wd button { flex:1; aspect-ratio:1; max-width:46px; border-radius:50%; background:#fff; border:1.5px solid var(--line); font-size:15px; }
@@ -388,8 +390,9 @@ function firstOcc(t, today, lastDone) {
   if (o && lastDone && lastDone >= o.start) o = occAfter(t, maxYmd(lastDone, o.start), 1);
   return o;
 }
-/** 完了したときの次の回 */
+/** 完了したときの次の回(単発は次がないので空) */
 function nextAfterDone(t, done) {
+  if (t.type === 'once') return { start: '', end: '' };
   if (CAL_TYPES.indexOf(t.type) >= 0) return occAfter(t, maxYmd(done, t.nextDue || done), t.every);
   var n;
   if (t.base === 'due' && t.nextDue) {
@@ -413,6 +416,7 @@ function wdText(list) {
     .map(function (d) { return WDJ[d]; }).join('・');
 }
 function scheduleText(t) {
+  if (t.type === 'once') return '単発';
   var n = Number(t.every) || 1;
   if (t.type === 'weekly') return (n === 1 ? '毎週 ' : n + '週ごと ') + wdText(t.weekdays) + '曜';
   if (t.type === 'monthly') return (n === 1 ? '毎月 ' : n + 'ヶ月ごと ') + (t.mday === 'last' ? '末日' : t.mday + '日');
@@ -487,11 +491,12 @@ function fmt(s) {
 }
 function endOf(t) { return t.nextEnd || t.nextDue; }
 function md(s) { const p = ymdP(s); return p[1] + '/' + p[2]; }
-function shortDue(t) { const e = endOf(t); return e !== t.nextDue ? md(t.nextDue) + '〜' + md(e) : fmt(t.nextDue); }
+function shortDue(t) { if (!t.nextDue) return ''; const e = endOf(t); return e !== t.nextDue ? md(t.nextDue) + '〜' + md(e) : fmt(t.nextDue); }
 function dueText(t) { const e = endOf(t); return e !== t.nextDue ? fmt(t.nextDue) + '〜' + fmt(e) : fmt(t.nextDue); }
 
 /** カウントダウン表示 */
 function status(t) {
+  if (!t.nextDue) return { cls:'later', ds:99999, de:99999, badge:'完了', small:'', big:'完了しました', detail:'単発のタスクです。' + (t.lastDone ? fmt(t.lastDone) + 'に完了しました。' : '') };
   const e = endOf(t), isRange = e !== t.nextDue;
   const ds = daysBetween(t.nextDue, D.today), de = daysBetween(e, D.today);
   if (de < 0) return { cls:'over', ds, de, badge:(-de) + '日遅れ', small:shortDue(t),
@@ -519,7 +524,7 @@ let showAllDone = false;
 /** 今日の達成率:今日やること(期限切れ・今日・期間中)のうち、今日完了したものの割合 */
 function todayStats(tasks) {
   const doneToday = tasks.filter(t => t.lastDone === D.today);
-  const remaining = tasks.filter(t => status(t).ds <= 0);
+  const remaining = tasks.filter(t => t.nextDue && status(t).ds <= 0);
   const total = doneToday.length + remaining.length;
   return { done: doneToday, remaining, total, pct: total ? Math.round(doneToday.length / total * 100) : 100 };
 }
@@ -552,7 +557,7 @@ function render() {
   const chips = !cats.length ? '' : '<nav class="chips">' + ['すべて', ...cats].map(c =>
     `<button class="chip ${c === cat ? 'on' : ''}" data-cat="${esc(c)}">${c === 'すべて' ? '' : `<i style="background:${catColor(c)}"></i>`}${esc(c)}</button>`).join('') + '</nav>';
 
-  const tasks = D.tasks.filter(t => cat === 'すべて' || t.category === cat)
+  const tasks = D.tasks.filter(t => (cat === 'すべて' || t.category === cat) && (t.nextDue || t.lastDone === D.today))
     .sort((a, b) => endOf(a).localeCompare(endOf(b)) || a.nextDue.localeCompare(b.nextDue) || a.name.localeCompare(b.name, 'ja'));
   const st = todayStats(tasks);
   let html = heroHtml(st) + chips;
@@ -572,7 +577,7 @@ function render() {
       (st.done.length > 3 ? `<button class="more-done" data-alldone>${showAllDone ? '閉じる' : 'すべて表示'}</button>` : '');
   }
   // これから
-  const rest = tasks.filter(t => status(t).ds > 0 && t.lastDone !== D.today);
+  const rest = tasks.filter(t => t.nextDue && status(t).ds > 0 && t.lastDone !== D.today);
   const later = [['soon', '7日以内', s => s.ds <= 7], ['month', '30日以内', s => s.ds <= 30], ['', 'それ以降', () => true]];
   const buckets = later.map(() => []);
   rest.forEach(t => { const s = status(t); buckets[later.findIndex(g => g[2](s))].push(t); });
@@ -587,7 +592,7 @@ function card(t, isDone) {
   if (t.category) bits.push(`<span class="tag" style="background:${catColor(t.category)}24"><i style="background:${catColor(t.category)}"></i>${esc(t.category)}</span>`);
   bits.push(`<span>${esc(scheduleText(t))}</span>`);
   const last = isDone ? (t.lastBy ? t.lastBy + 'がやりました' : '') : (t.lastDone ? lastText(t) + (t.lastBy ? ' ' + t.lastBy : '') : '前回 まだ記録なし');
-  const badge = isDone ? `<b>できた</b><small>次回 ${esc(shortDue(t))}</small>` : `<b>${esc(st.badge)}</b><small>${esc(st.small)}</small>`;
+  const badge = isDone ? `<b>できた</b><small>${t.nextDue ? '次回 ' + esc(shortDue(t)) : '単発・終了'}</small>` : `<b>${esc(st.badge)}</b><small>${esc(st.small)}</small>`;
   return `<div class="card ${isDone ? 'isdone' : st.cls}" data-id="${esc(t.id)}">
     ${isDone ? `<span class="check">${CHECK_SVG}</span>` : `<button class="check" data-done="${esc(t.id)}" aria-label="完了">${CHECK_SVG}</button>`}
     <div class="body"><div class="name">${esc(t.name)}</div><div class="sub">${bits.join('')}</div>${last ? `<div class="last">${esc(last)}</div>` : ''}</div>
@@ -608,7 +613,7 @@ function groupCard(g) {
   if (g.schedule) meta.push('予定: ' + g.schedule);
   const SHOW = 3;
   return `<div class="hgroup ${g.exists ? '' : 'gone'}">
-    <div class="hhead"><div class="hname">${esc(g.name)}${g.category ? `<span class="hcat">${esc(g.category)}</span>` : ''}${g.exists ? '' : '<span class="hcat">(削除したタスク)</span>'}</div>
+    <div class="hhead"><div class="hname">${esc(g.name)}${g.category ? `<span class="hcat">${esc(g.category)}</span>` : ''}${g.exists ? '' : '<span class="hcat">(削除・終了したタスク)</span>'}</div>
       <div class="hcount">${g.count}回</div></div>
     <div class="hmeta">${esc(meta.join(' ・ '))}</div>
     ${whoChips(g.who)}
@@ -724,7 +729,7 @@ async function complete(id, date) {
   const o = nextAfterDone(t, date);
   if (o) D.tasks[i] = Object.assign({}, t, { nextDue:o.start, nextEnd:o.end, lastDone:date, lastBy:D.me });
   render(); closeSheet();
-  const nx = o ? (o.end !== o.start ? fmt(o.start) + '〜' + fmt(o.end) : fmt(o.start)) : '';
+  const nx = o && o.start ? (o.end !== o.start ? fmt(o.start) + '〜' + fmt(o.end) : fmt(o.start)) : '';
   const tt = toast(`「${t.name}」完了。${nx ? '次回は ' + nx : ''}`, true);
   pending++;
   try {
@@ -796,6 +801,7 @@ function openDetail(id) {
     if (box && box.dataset.tid === t.id && !box.dataset.loaded) { box.dataset.loaded = '1'; box.textContent = '読み込めませんでした(通信を確認してください)'; }
   });
   const di = $('#d-date'); di.value = D.today; di.max = D.today;
+  if (!t.nextDue) { di.closest('label').hidden = true; $('#d-done').hidden = true; }
   $('#d-done').onclick = () => { if (!di.value) return alert('完了した日を選んでください'); complete(t.id, di.value); };
   $('#d-edit').onclick = () => openForm(t);
   $('#d-del').onclick = async () => {
@@ -824,6 +830,7 @@ function openForm(t) {
     <div class="seg" id="f-type">
       <button data-v="interval">◯日・◯ヶ月ごと</button><button data-v="weekly">毎週◯曜日</button>
       <button data-v="monthly">毎月◯日</button><button data-v="yearly">毎年の時期</button>
+      <button data-v="once" class="wide">単発(この日に1回だけ)</button>
     </div>
 
     <div id="sec-interval">
@@ -859,10 +866,10 @@ function openForm(t) {
       <label>間隔<div class="inline"><input id="f-everyy" type="number" min="1" max="10" inputmode="numeric"><span>年ごと(毎年なら1)</span></div></label>
     </div>
 
-    <label>前回やった日(わかれば)<input id="f-last" type="date"></label>
+    <label id="f-last-l">前回やった日(わかれば)<input id="f-last" type="date"></label>
     <div id="sec-next">
-      <label>次回予定日<input id="f-next" type="date"></label>
-      <div class="hint">前回やった日とくり返しから自動で計算します。手で変えることもできます。</div>
+      <label><span id="f-next-l">次回予定日</span><input id="f-next" type="date"></label>
+      <div class="hint" id="f-next-h">前回やった日とくり返しから自動で計算します。手で変えることもできます。</div>
     </div>
     <div class="preview" id="f-preview"></div>
     <label>メモ(任意)<textarea id="f-memo" rows="3" maxlength="1000" placeholder="例:フィルターは型番ABC-123"></textarea></label>
@@ -884,7 +891,7 @@ function openForm(t) {
   setEp('re', t && t.type === 'yearly' ? t.rangeEnd : '');
   $('#f-last').value = t ? (t.lastDone || '') : '';
   $('#f-last').max = D.today;
-  $('#f-next').value = t && t.type === 'interval' ? t.nextDue : D.today;
+  $('#f-next').value = t && (t.type === 'interval' || t.type === 'once') ? (t.nextDue || '') : D.today;
   $('#f-memo').value = t ? (t.memo || '') : '';
   const origSig = t ? scheduleSig(t) : '';
 
@@ -895,13 +902,21 @@ function openForm(t) {
     if (type === 'weekly') { o.every = parseInt($('#f-everyw').value, 10) || 1; o.weekdays = [...wd]; }
     if (type === 'monthly') { o.every = parseInt($('#f-everym').value, 10) || 1; o.mday = $('#f-mday').value; }
     if (type === 'yearly') { o.every = parseInt($('#f-everyy').value, 10) || 1; o.rangeStart = getEp('rs'); o.rangeEnd = $('#f-rem').value ? getEp('re') : ''; }
+    if (type === 'once') o.type = 'once';
     return o;
   }
   function update() {
     document.querySelectorAll('#f-type button').forEach(b => b.classList.toggle('on', b.dataset.v === type));
     document.querySelectorAll('#f-wd button').forEach(b => b.classList.toggle('on', wd.has(Number(b.dataset.d))));
-    ['interval', 'weekly', 'monthly', 'yearly'].forEach(k => { $('#sec-' + k).hidden = k !== type; });
-    $('#sec-next').hidden = type !== 'interval';
+    const once = type === 'once';
+    // 単発のときは、くり返しの設定と「前回やった日」をグレーアウト
+    ['interval', 'weekly', 'monthly', 'yearly'].forEach(k => { $('#sec-' + k).hidden = once ? k !== 'interval' : k !== type; });
+    $('#sec-interval').classList.toggle('off', once);
+    $('#sec-interval').querySelectorAll('input, select').forEach(x => { x.disabled = once; });
+    $('#f-last-l').classList.toggle('off', once); $('#f-last').disabled = once;
+    $('#sec-next').hidden = !(type === 'interval' || once);
+    $('#f-next-l').textContent = once ? '日付' : '次回予定日';
+    $('#f-next-h').textContent = once ? 'この日にやることとして登録します。完了すると一覧から外れて「きろく」に残ります。' : '前回やった日とくり返しから自動で計算します。手で変えることもできます。';
     ['rs', 're'].forEach(k => {
       const isDay = $('#f-' + k + 'p').value === 'day';
       $('#f-' + k + 'd').hidden = !isDay; $('#f-' + k + 'd-l').hidden = !isDay;
@@ -910,6 +925,11 @@ function openForm(t) {
 
     const d = draft(), pv = $('#f-preview');
     pv.classList.remove('err');
+    if (once) {
+      const nx = $('#f-next').value;
+      pv.textContent = nx ? `単発・${fmt(nx)}(${countText(nx, nx)})` : '日付を入れてください';
+      return;
+    }
     if (type === 'interval') {
       const last = $('#f-last').value;
       if (!touched && last) $('#f-next').value = addInterval(last, d.every, d.unit);
@@ -947,6 +967,8 @@ function openForm(t) {
     });
     if (!input.name) return alert('タスク名を入力してください');
     if (type === 'interval' && !input.nextDue) return alert('次回予定日を入力してください');
+    if (type === 'once' && !input.nextDue) return alert('日付を入力してください');
+    if (type === 'once') input.lastDone = '';
     if (type === 'weekly' && !input.weekdays.length) return alert('曜日を選んでください');
     D = await run('saveTask', input); saveCache(); render(); closeSheet(); toast(t ? '保存しました' : '追加しました');
   };
